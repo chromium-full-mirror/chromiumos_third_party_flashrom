@@ -342,6 +342,8 @@
 #include "spi.h"
 #include "usb_device.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <libusb.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -361,6 +363,7 @@ static const struct dev_entry devs_raiden[] = {
 };
 
 #define GOOGLE_VID                  (0x18D1)
+#define GOOGLE_TI50_DAUNTLESS_PID   (0x504A)
 #define GOOGLE_RAIDEN_SPI_SUBCLASS  (0x51)
 
 enum {
@@ -507,6 +510,23 @@ union usb_spi_packet_v1 {
  * 2040-byte v2 SPI read response (34 packets) in a single transfer.
  */
 #define RAIDEN_V2_MAX_BATCH_PACKETS         (64)
+
+/*
+ * Dauntless (H1D3C) SPI_HOST0 tri-states SPICLK while idle with CS# held low,
+ * and Ti50 releases before 0.X.360 leave SPICLK without an internal pull-down
+ * (b/593558738, b/594629415). Clamp reads to Ti50's 512B USB bulk IN queue
+ * (8 * 60B) so CS# deasserts without hitting transfer_backoff, and clamp writes
+ * to one 64B CmdTransferStart packet (58B) so CS# never idles between OUT
+ * packets.
+ *
+ * Add JEDEC_BYTE_PROGRAM_OUTSIZE to TI50_DAUNTLESS_MAX_READ_COUNT because
+ * configure_protocol() subtracts it from max_spi_read_count to derive
+ * spi_config->max_data_read.
+ */
+#define TI50_DAUNTLESS_MAX_DATA_READ        (8 * USB_SPI_PAYLOAD_SIZE_V2_RESPONSE)
+#define TI50_DAUNTLESS_MAX_READ_COUNT       (TI50_DAUNTLESS_MAX_DATA_READ + JEDEC_BYTE_PROGRAM_OUTSIZE)
+#define TI50_DAUNTLESS_MAX_WRITE_COUNT      (USB_SPI_PAYLOAD_SIZE_V2_START)
+#define TI50_DAUNTLESS_FIXED_RW_MINOR       (360UL)
 
 enum packet_id_type {
 	/* Request USB SPI configuration data from device. */
@@ -1526,6 +1546,59 @@ static int find_endpoints(struct usb_device *dev, uint8_t *in_ep, uint8_t *out_e
 }
 
 /*
+ * Ti50 exports "RO: <epoch>.<major>.<minor> RW: <epoch>.<major>.<minor>" in
+ * iConfiguration (since 2021). Fail safe to clamping when the string is
+ * missing, unreadable, or unparseable, or when RW minor is below 360
+ * (including non-zero-epoch DBG images).
+ */
+static bool dauntless_needs_spiclk_clamp(const struct usb_device *dev)
+{
+	if (!dev->config_descriptor || dev->config_descriptor->iConfiguration == 0) {
+		msg_pwarn("Raiden: Missing Dauntless Ti50 config string index; clamping\n");
+		return true;
+	}
+
+	unsigned char cfg_str[64] = { 0 };
+	int rc = libusb_get_string_descriptor_ascii(dev->handle,
+			dev->config_descriptor->iConfiguration,
+			cfg_str, sizeof(cfg_str) - 1);
+	if (rc <= 0 || rc >= (int)sizeof(cfg_str)) {
+		msg_pwarn("Raiden: Failed to read Dauntless Ti50 config string (%s); clamping\n",
+			  rc < 0 ? libusb_error_name(rc) : (rc == 0 ? "empty" : "too long"));
+		return true;
+	}
+	cfg_str[rc] = '\0';
+
+	const char *p = strstr((const char *)cfg_str, "RW:");
+	if (!p || (p != (const char *)cfg_str && p[-1] != ' '))
+		goto unparsed;
+	p += 3;
+	while (*p == ' ')
+		p++;
+
+	char *end;
+	errno = 0;
+	if (!isdigit((unsigned char)*p))
+		goto unparsed;
+	strtoul(p, &end, 10); /* epoch */
+	if (errno || *end != '.' || !isdigit((unsigned char)end[1]))
+		goto unparsed;
+	strtoul(end + 1, &end, 10); /* major */
+	if (errno || *end != '.' || !isdigit((unsigned char)end[1]))
+		goto unparsed;
+	unsigned long minor = strtoul(end + 1, &end, 10);
+	if (errno || (*end != '\0' && !isspace((unsigned char)*end)))
+		goto unparsed;
+
+	return minor < TI50_DAUNTLESS_FIXED_RW_MINOR;
+
+unparsed:
+	msg_pwarn("Raiden: Unrecognized Dauntless Ti50 config string '%s'; clamping\n",
+		  (const char *)cfg_str);
+	return true;
+}
+
+/*
  * Configure the USB SPI master based on the device we are connected to.
  * It will use the device's bInterfaceProtocol to identify which protocol
  * is being used by the device USB SPI interface and if needed query the
@@ -1562,6 +1635,30 @@ static int configure_protocol(struct raiden_debug_spi_data *ctx_data)
 		status = get_spi_config_v2(ctx_data);
 		if (status) {
 			return status;
+		}
+		{
+			struct libusb_device_descriptor desc = { 0 };
+			int ret = libusb_get_device_descriptor(ctx_data->dev->device, &desc);
+			if (ret) {
+				msg_pdbg("Raiden: Failed to get device descriptor: %s\n",
+					 libusb_error_name(ret));
+			} else if (desc.idVendor == GOOGLE_VID &&
+				   desc.idProduct == GOOGLE_TI50_DAUNTLESS_PID &&
+				   dauntless_needs_spiclk_clamp(ctx_data->dev)) {
+				bool clamped = false;
+				if (ctx_data->max_spi_read_count > TI50_DAUNTLESS_MAX_READ_COUNT) {
+					ctx_data->max_spi_read_count = TI50_DAUNTLESS_MAX_READ_COUNT;
+					clamped = true;
+				}
+				if (ctx_data->max_spi_write_count > TI50_DAUNTLESS_MAX_WRITE_COUNT) {
+					ctx_data->max_spi_write_count = TI50_DAUNTLESS_MAX_WRITE_COUNT;
+					clamped = true;
+				}
+				if (clamped) {
+					msg_pwarn("Raiden: Clamped Dauntless Ti50 limits (max_read=%u, max_write=%u)\n",
+						  ctx_data->max_spi_read_count, ctx_data->max_spi_write_count);
+				}
+			}
 		}
 		break;
 	default:

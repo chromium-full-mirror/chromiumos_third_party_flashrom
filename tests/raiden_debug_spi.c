@@ -200,6 +200,10 @@ struct raiden_debug_v2_mock_state {
 	bool write_only;
 	bool cmd_pending;
 	unsigned int read_cnt;
+	uint16_t max_write_count;
+	uint16_t max_read_count;
+	uint8_t i_configuration;
+	const char *config_str;
 	uint8_t read_payload[256];
 };
 
@@ -207,11 +211,15 @@ static int raiden_debug_v2_libusb_get_config_descriptor(
 		void *state, libusb_device *dev, uint8_t config_index, struct libusb_config_descriptor **config)
 {
 	int ret = raiden_debug_libusb_get_config_descriptor(state, dev, config_index, config);
-	if (ret == 0 && *config && (*config)->interface &&
-	    (*config)->interface->altsetting) {
-		struct libusb_interface_descriptor *desc =
-			(struct libusb_interface_descriptor *)(*config)->interface->altsetting;
-		desc->bInterfaceProtocol = 0x02; /* GOOGLE_RAIDEN_SPI_PROTOCOL_V2 */
+	if (ret == 0 && *config) {
+		struct raiden_debug_v2_mock_state *s = state;
+		if (s)
+			(*config)->iConfiguration = s->i_configuration;
+		if ((*config)->interface && (*config)->interface->altsetting) {
+			struct libusb_interface_descriptor *desc =
+				(struct libusb_interface_descriptor *)(*config)->interface->altsetting;
+			desc->bInterfaceProtocol = 0x02; /* GOOGLE_RAIDEN_SPI_PROTOCOL_V2 */
+		}
 	}
 	return ret;
 }
@@ -243,8 +251,8 @@ static int raiden_debug_v2_libusb_bulk_transfer(void *state, libusb_device_handl
 			uint16_t feature_bitmap;
 		} __attribute__((packed)) rsp = {
 			.packet_id = 1, /* USB_SPI_PKT_ID_RSP_USB_SPI_CONFIG */
-			.max_write_count = 2040,
-			.max_read_count = 2040,
+			.max_write_count = s->max_write_count ? s->max_write_count : 2040,
+			.max_read_count = s->max_read_count ? s->max_read_count : 2040,
 			.feature_bitmap = 1,
 		};
 		memset(data, 0, length);
@@ -337,6 +345,9 @@ void raiden_debug_v2_read_response_batched_test_success(void **state)
 
 	assert_int_equal(0, flashrom_programmer_init(&flashprog, programmer_raiden_debug_spi.name, raiden_debug_param));
 
+	assert_int_equal(2035, registered_masters[0].spi.max_data_read);
+	assert_int_equal(2035, registered_masters[0].spi.max_data_write);
+
 	struct flashctx flash = { .mst = &registered_masters[0] };
 	unsigned char cmd = 0x03;
 	unsigned char readbuf[120] = { 0 };
@@ -380,12 +391,142 @@ void raiden_debug_v2_write_only_test_success(void **state)
 
 	assert_int_equal(0, flashrom_programmer_init(&flashprog, programmer_raiden_debug_spi.name, raiden_debug_param));
 
+	assert_int_equal(2035, registered_masters[0].spi.max_data_read);
+	assert_int_equal(2035, registered_masters[0].spi.max_data_write);
+
 	struct flashctx flash = { .mst = &registered_masters[0] };
 	unsigned char cmd[4] = { 0x06, 0x01, 0x02, 0x03 };
 
 	assert_int_equal(0, spi_send_command(&flash, 4, 0, cmd, NULL));
 
 	assert_int_equal(0, flashrom_programmer_shutdown(flashprog));
+	io_mock_register(NULL);
+}
+
+static int raiden_debug_dauntless_libusb_get_string_descriptor_ascii(
+		void *state, libusb_device_handle *devh, uint8_t desc_index,
+		unsigned char *data, int length)
+{
+	struct raiden_debug_v2_mock_state *s = state;
+	if (!s || desc_index != s->i_configuration || !s->config_str)
+		return LIBUSB_ERROR_TIMEOUT;
+	if (length <= 0)
+		return 0;
+	int len = (int)strlen(s->config_str);
+	if (len >= length)
+		len = length - 1;
+	memcpy(data, s->config_str, len);
+	data[len] = '\0';
+	return len;
+}
+
+static int raiden_debug_dauntless_libusb_get_device_descriptor(
+		void *state, libusb_device *dev, struct libusb_device_descriptor *desc)
+{
+	desc->idVendor = 0x18D1; /* GOOGLE_VID */
+	desc->idProduct = 0x504A; /* GOOGLE_TI50_DAUNTLESS_PID */
+	desc->bNumConfigurations = 1;
+
+	return 0;
+}
+
+void raiden_debug_v2_dauntless_limits_test_success(void **state)
+{
+	(void) state;
+	struct raiden_debug_v2_mock_state mock_state = {
+		.is_configured = false,
+		.write_only = true,
+		.read_cnt = 0,
+	};
+
+	struct io_mock_fallback_open_state raiden_debug_fallback_open_state = {
+		.noc = 0,
+		.paths = { NULL },
+	};
+	const struct io_mock raiden_debug_v2_io = {
+		.state = &mock_state,
+		.libusb_get_device_list = raiden_debug_libusb_get_device_list,
+		.libusb_free_device_list = raiden_debug_libusb_free_device_list,
+		.libusb_get_device_descriptor = raiden_debug_dauntless_libusb_get_device_descriptor,
+		.libusb_get_config_descriptor = raiden_debug_v2_libusb_get_config_descriptor,
+		.libusb_free_config_descriptor = raiden_debug_libusb_free_config_descriptor,
+		.libusb_get_string_descriptor_ascii = raiden_debug_dauntless_libusb_get_string_descriptor_ascii,
+		.libusb_bulk_transfer = raiden_debug_v2_libusb_bulk_transfer,
+		.fallback_open_state = &raiden_debug_fallback_open_state,
+	};
+
+	io_mock_register(&raiden_debug_v2_io);
+
+	struct flashrom_programmer *flashprog;
+	char raiden_debug_param[32];
+	snprintf(raiden_debug_param, sizeof(raiden_debug_param), "address=%d", USB_DEVICE_ADDRESS);
+
+	assert_int_equal(0, flashrom_programmer_init(&flashprog, programmer_raiden_debug_spi.name, raiden_debug_param));
+
+	/* Dauntless Ti50 clamps reads to 480B (8 * 60B) and writes to 53B (58B - 5B). */
+	assert_int_equal(480, registered_masters[0].spi.max_data_read);
+	assert_int_equal(53, registered_masters[0].spi.max_data_write);
+
+	struct flashctx flash = { .mst = &registered_masters[0] };
+	unsigned char cmd[59] = { 0x02 };
+	unsigned char readbuf[486] = { 0 };
+	assert_int_equal(0, spi_send_command(&flash, 58, 0, cmd, NULL));
+	assert_int_equal(SPI_INVALID_LENGTH, spi_send_command(&flash, 59, 0, cmd, NULL));
+	assert_int_equal(SPI_INVALID_LENGTH, spi_send_command(&flash, 4, 486, cmd, readbuf));
+
+	assert_int_equal(0, flashrom_programmer_shutdown(flashprog));
+
+	/* Verify smaller device-reported limits are preserved without raising them. */
+	mock_state.is_configured = false;
+	mock_state.cmd_pending = false;
+	mock_state.max_read_count = 64;
+	mock_state.max_write_count = 32;
+
+	assert_int_equal(0, flashrom_programmer_init(&flashprog, programmer_raiden_debug_spi.name, raiden_debug_param));
+	assert_int_equal(59, registered_masters[0].spi.max_data_read);
+	assert_int_equal(27, registered_masters[0].spi.max_data_write);
+	assert_int_equal(0, flashrom_programmer_shutdown(flashprog));
+
+	/* Verify Ti50 RW version gating via iConfiguration (fixed in 0.X.360, b/594629415). */
+	const struct {
+		const char *cfg;
+		bool expect_clamped;
+	} version_cases[] = {
+		{ "RO: 0.0.66 RW: 0.23.140", true },
+		{ "RO: 0.0.66 RW: 0.23.359", true },
+		{ "RO: 0.0.66 RW: 0.23.360", false },
+		{ "RO: 0.0.66 RW: 0.24.360", false },
+		{ "RO: 0.0.66 RW: 0.26.330", true },
+		{ "RO: 0.0.66 RW: 1.0.0", true },
+		{ "RO: 0.0.66 RW: 1.23.359", true },
+		{ "RO: 0.0.66 RW: 1.23.360", false },
+		{ "RO:0.0.0 RW:0.0.0", true },
+		{ "RO: 0.0.66 RW: 0.23.-1", true },
+		{ "RO: 0.0.66 RW: -1.23.360", true },
+		{ "RO: 0.0.66 RW: +1.23.360", true },
+		{ "RO: 0.0.66 RW: 999999999999999999999.23.360", true },
+		{ "RO: 0.0.66 RW: 0.23.", true },
+		{ "RO: 0.0.66 RW: 0.23.360foo", true },
+		{ "FOORW: 1.23.360", true },
+		{ "RO: 0.0.66", true },
+		{ "", true },
+		{ NULL, true },
+	};
+	mock_state.max_read_count = 0;
+	mock_state.max_write_count = 0;
+	mock_state.i_configuration = 3;
+	for (size_t i = 0; i < ARRAY_SIZE(version_cases); i++) {
+		mock_state.is_configured = false;
+		mock_state.cmd_pending = false;
+		mock_state.config_str = version_cases[i].cfg;
+		assert_int_equal(0, flashrom_programmer_init(&flashprog,
+				programmer_raiden_debug_spi.name, raiden_debug_param));
+		assert_int_equal(version_cases[i].expect_clamped ? 480 : 2035,
+				registered_masters[0].spi.max_data_read);
+		assert_int_equal(version_cases[i].expect_clamped ? 53 : 2035,
+				registered_masters[0].spi.max_data_write);
+		assert_int_equal(0, flashrom_programmer_shutdown(flashprog));
+	}
 	io_mock_register(NULL);
 }
 #else
@@ -396,4 +537,5 @@ void raiden_debug_v2_write_only_test_success(void **state)
 	SKIP_TEST(raiden_debug_target1_basic_lifecycle_test_success)
 	SKIP_TEST(raiden_debug_v2_read_response_batched_test_success)
 	SKIP_TEST(raiden_debug_v2_write_only_test_success)
+	SKIP_TEST(raiden_debug_v2_dauntless_limits_test_success)
 #endif /* CONFIG_RAIDEN_DEBUG_SPI */
